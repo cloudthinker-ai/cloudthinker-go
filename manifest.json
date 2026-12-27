@@ -1,9 +1,9 @@
 {
   "format_version": 1,
-  "source_commit": "9ba5951f169ef980fadae8c117f5eef9c60486ae",
+  "source_commit": "7eabb4cecc8ac32b15b7f73a6ee44d09ebcb703e",
   "dirty": false,
-  "contract_sha256": "624ac01d81f564a7a036a3a968b2d1efc0a44e45f6eb69687c252325ec129fb2",
-  "operations": 83,
+  "contract_sha256": "4e68bd4a0a912f41ee55844f5a3181a08cc36a02a3079f6e181fcedeaf0c2dd5",
+  "operations": 84,
   "generators": {
     "cloudthinker-spec": "source-commit",
     "datamodel-code-generator": "0.90.0",
@@ -24,17 +24,18 @@
     "README.md": "73bfad69656645bc10b4817cf665dec471e41e9de9f017c9634b9281a1689734",
     "SECURITY.md": "1f5c3b3601a75a409e3ea5da904e2df8a1f7690ea6ef4fdb6e1d092bcfd924c4",
     "auth.go": "21be88424c5bb39ff5b5c7ebdcacd0bee9b76ff37ee95402bc394c241df5a7b2",
-    "client.go": "dc9b33980a403ff0cfb675edc1f4aa9451bf89f6b2b791c262a6b26b1bcb3c4c",
-    "client_test.go": "566df14be532406be9ecc6d8630ceb09b723de7b0d37ecdac2a6faa1b3dd66af",
+    "client.go": "e5d1c3ac3c7a02b42b32d654b972243ae53ce2cb95db3fb591b6ce6854341a81",
+    "client_test.go": "7b5671597439004de92a7cdb220bbb4b91f9ab132d67178c73207a52995c6487",
     "doc.go": "8402528942987110fc9be0dd7ad8a840c6fa19b1e357e4ece59426e659b8ad90",
     "errors.go": "2eb2546d72c4c74200a800589594d3d10afe52ccc21bfa721da64b8d89b11962",
     "examples/direct_connection_read/main.go": "563c046337fe6b7d11ea54cb88c61a5e05967c148d34b5cf9f53a20ba4dd1fae",
-    "executions.go": "311b7837a4656b6c725ef3a1d8c84b4902ed1d7bc476e310540f6e2a0d26a5b5",
+    "executions.go": "abf378a9f56f84046d78b2ef99a64af78638160b79c76e6d9f8da867beac052a",
     "go.mod": "0542eef8e3d7f39751b667d39f70b16bea6606e9e56dd20c70b29d4b146067eb",
     "meta.go": "e38307191b1ef385f9958cd285a17afdf60ed29a7d95199df50f05466e1ab690",
-    "operations_gen.go": "1a30efff3ec28f854f814e68bd54dc0c5622ed7b84e867709f521456d18eb97b",
-    "page.go": "c53f0484dd8c53da48ff7e209ceac1126e26072e354e696e28e7af4245a684e0",
+    "operations_gen.go": "557ed037a1d11348d2a95a75452d86f303d44a51086f8e5faef0befc095f0b20",
+    "page.go": "cbf1c3a48971c4e54376b1983cbfbbe12c2b56ea09a8fc8f8d5b1e559dc5630c",
     "surface.go": "0f914591856dd570802c018edf19d41f67abb8dc8f3b9f8f5ba2ab084e1fd3ed",
-    "transport.go": "0d0f5b4b38f09cb32cd3dbc8b34a04c5c82f13bb251627f4d05f316f51f260ad"
+    "transport.go": "48489c277d70eab0f1da4c415490e1ffa99160cb1e92e124f09cbd154cb67a3c",
+    "transport_test.go": "02cc38ce91a60ffcfe7bf4e1a64c8bfab635cd99c46d4ebc1ae61869ad75ca69"
   }
 }

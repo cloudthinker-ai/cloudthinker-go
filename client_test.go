@@ -1852,3 +1852,490 @@ func TestExecutionCursorNeverRegresses(t *testing.T) {
 		t.Fatalf("unexpected result %v, error %v", result, err)
 	}
 }
+
+type typedNilResumeBody struct {
+	PayloadDigest string `json:"payload_digest,omitempty"`
+}
+
+func (b *typedNilResumeBody) MarshalJSON() ([]byte, error) {
+	if b == nil {
+		return []byte("null"), nil
+	}
+	type alias typedNilResumeBody
+	return json.Marshal((*alias)(b))
+}
+
+func TestWritesDefaultNoAutoRetryAndClientTimeoutNeverRetriesWrite(t *testing.T) {
+	t.Parallel()
+
+	createMeta, ok := cloudthinker.OperationByID("connections.writes.create")
+	if !ok || !createMeta.Confirm || createMeta.DefaultRetryPolicy != cloudthinker.RetryNoAutoRetryOnUnknownOutcome {
+		t.Fatalf("unexpected writes.create meta: %+v ok=%t", createMeta, ok)
+	}
+	resumeMeta, ok := cloudthinker.OperationByID("connections.writes.resume")
+	if !ok || resumeMeta.DefaultRetryPolicy != cloudthinker.RetryNoAutoRetryOnUnknownOutcome {
+		t.Fatalf("unexpected writes.resume meta: %+v ok=%t", resumeMeta, ok)
+	}
+
+	var createHits atomic.Int64
+	var resumeHits atomic.Int64
+	var customTimeoutHits atomic.Int64
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/public/v1/workspaces/ws-1/connections/writes":
+			createHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"dependency_unavailable","category":"dependency_unavailable","message":"unknown write","outcome":"unknown","retryable":true}}`))
+		case "/api/public/v1/workspaces/ws-1/connections/writes/exec-1/resume":
+			n := resumeHits.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"dependency_unavailable","category":"dependency_unavailable","message":"unknown resume","outcome":"unknown","retryable":true}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"value":"resumed"}`))
+		case "/api/public/v1/workspaces/ws-1/custom-timeout-write":
+			customTimeoutHits.Add(1)
+			time.Sleep(200 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"value":"late"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithWorkspace("ws-1"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(3),
+	)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Default opts=nil on writes.create refuses retry on unknown outcome.
+	_, err = client.Connections().Writes().Create(context.Background(), cloudthinker.BodyOf(testPayload{Value: "go"}), nil)
+	if apiErr, ok := cloudthinker.AsAPIError(err); !ok || !apiErr.HasUnknownOutcome() {
+		t.Fatalf("expected unknown outcome APIError, got %v", err)
+	}
+	if createHits.Load() != 1 {
+		t.Fatalf("expected 1 create hit, got %d", createHits.Load())
+	}
+
+	// Default opts=nil on writes.resume refuses retry on unknown outcome.
+	_, err = client.Connections().Writes().Resume(context.Background(), "exec-1", nil, nil)
+	if apiErr, ok := cloudthinker.AsAPIError(err); !ok || !apiErr.HasUnknownOutcome() {
+		t.Fatalf("expected unknown outcome APIError, got %v", err)
+	}
+	if resumeHits.Load() != 1 {
+		t.Fatalf("expected 1 resume hit, got %d", resumeHits.Load())
+	}
+
+	// Explicit RetryStandard override allows retrying writes.resume.
+	resumeHits.Store(0)
+	resp, err := client.Connections().Writes().Resume(
+		context.Background(),
+		"exec-1",
+		nil,
+		&cloudthinker.WriteOptions{RetryPolicy: cloudthinker.RetryStandard},
+	)
+	if err != nil {
+		t.Fatalf("expected explicit RetryStandard override to succeed, got %v", err)
+	}
+	decoded, err := cloudthinker.DecodeResponse[testPayload](resp)
+	if err != nil || decoded.Data.Value != "resumed" || resumeHits.Load() != 2 {
+		t.Fatalf("unexpected override result: %+v err=%v hits=%d", decoded, err, resumeHits.Load())
+	}
+
+	// Even when custom http.Client.Timeout fires (while ctx.Err() == nil) under RetryStandard,
+	// write calls MUST NOT auto-retry.
+	customClient, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithWorkspace("ws-1"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(3),
+		cloudthinker.WithHTTPClient(&http.Client{Timeout: 50 * time.Millisecond}),
+	)
+	if err != nil {
+		t.Fatalf("New customClient failed: %v", err)
+	}
+	defer func() { _ = customClient.Close() }()
+
+	_, err = customClient.RawRequest(
+		context.Background(),
+		http.MethodPost,
+		"/v1/workspaces/{workspace_id}/custom-timeout-write",
+		nil,
+		nil,
+		cloudthinker.BodyOf(testPayload{Value: "go"}),
+		&cloudthinker.WriteOptions{RetryPolicy: cloudthinker.RetryStandard},
+	)
+	var netErr *cloudthinker.NetworkError
+	if !errors.As(err, &netErr) || !netErr.TimedOut || !netErr.UnknownOutcome {
+		t.Fatalf("expected timed-out unknown-outcome NetworkError, got %T: %v", err, err)
+	}
+	if customTimeoutHits.Load() != 1 {
+		t.Fatalf("expected 1 hit (no retry on write client timeout), got %d", customTimeoutHits.Load())
+	}
+}
+
+func TestGoTimeoutPreservesLongerContextDeadlinePerRequestTimeoutAndConnectionFloor(t *testing.T) {
+	t.Parallel()
+
+	type readBody struct {
+		Targets         []string `json:"targets"`
+		Script          string   `json:"script"`
+		RunInBackground bool     `json:"run_in_background,omitempty"`
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(140 * time.Millisecond):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":"ok"}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	// Client default timeout is 50ms, shorter than the 140ms server delay.
+	client, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithWorkspace("ws-1"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(0),
+		cloudthinker.WithTimeout(50*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. Background ctx without deadline uses client default 50ms -> times out.
+	_, err = client.Token().Get(context.Background())
+	var netErr *cloudthinker.NetworkError
+	if !errors.As(err, &netErr) || !netErr.TimedOut {
+		t.Fatalf("expected default 50ms timeout, got %v", err)
+	}
+
+	// 2. Explicit client WithTimeout(50ms) is STILL enforced even when ctx has a longer deadline (500ms).
+	longCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err = client.Token().Get(longCtx)
+	if !errors.As(err, &netErr) || !netErr.TimedOut {
+		t.Fatalf("explicit client WithTimeout(50ms) must be enforced even with longer ctx deadline, got %v", err)
+	}
+
+	// 2b. Default client (no WithTimeout) defers to caller ctx deadline without truncation.
+	defaultClient, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithWorkspace("ws-1"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(0),
+	)
+	if err != nil {
+		t.Fatalf("New defaultClient failed: %v", err)
+	}
+	defer func() { _ = defaultClient.Close() }()
+	if _, err := defaultClient.Token().Get(longCtx); err != nil {
+		t.Fatalf("default client without WithTimeout should not truncate ctx deadline: %v", err)
+	}
+
+	// 3. Per-request CallOption WithCallTimeout overrides client timeout.
+	longClient, err := client.WithOptions(cloudthinker.WithCallTimeout(500 * time.Millisecond))
+	if err != nil {
+		t.Fatalf("WithOptions failed: %v", err)
+	}
+	if _, err := longClient.Token().Get(context.Background()); err != nil {
+		t.Fatalf("WithCallTimeout(500ms) should succeed: %v", err)
+	}
+
+	// 4. Sync connections.reads.create and writes.resume get >= 150s floor -> succeed against 140ms delay.
+	if _, err := client.Connections().Reads().Create(
+		context.Background(),
+		cloudthinker.BodyOf(readBody{Targets: []string{"pg-main"}, Script: "SELECT 1"}),
+		nil,
+	); err != nil {
+		t.Fatalf("sync reads.create should apply timeout floor: %v", err)
+	}
+	if _, err := client.Connections().Writes().Resume(context.Background(), "exec-1", nil, nil); err != nil {
+		t.Fatalf("writes.resume should apply timeout floor: %v", err)
+	}
+
+	// 5. Background read does NOT get sync floor -> times out at client 50ms.
+	_, err = client.Connections().Reads().Create(
+		context.Background(),
+		cloudthinker.BodyOf(readBody{Targets: []string{"pg-main"}, Script: "SELECT 1", RunInBackground: true}),
+		nil,
+	)
+	if !errors.As(err, &netErr) || !netErr.TimedOut {
+		t.Fatalf("expected background read to time out at 50ms, got %v", err)
+	}
+
+	// 6. Explicit per-request WriteOptions.WithTimeout overrides floor -> times out at 50ms.
+	_, err = client.Connections().Writes().Resume(
+		context.Background(),
+		"exec-1",
+		nil,
+		cloudthinker.NoAutoRetryOnUnknownOutcome().WithTimeout(50*time.Millisecond),
+	)
+	if !errors.As(err, &netErr) || !netErr.TimedOut {
+		t.Fatalf("expected explicit per-request timeout to override floor, got %v", err)
+	}
+}
+
+func TestGoTypedNilResumeAndExecutionApprovedAndPollErrorPreservation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Typed-nil json.Marshaler passed to Writes().Resume sends empty body without Content-Type: application/json.
+	var seenBody string
+	var seenContentType string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		seenBody = string(raw)
+		seenContentType = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":"resumed"}`))
+	}))
+	defer server.Close()
+
+	client, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithWorkspace("ws-1"),
+		cloudthinker.WithToken("ct_sat_abc"),
+	)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	var typedNil *typedNilResumeBody
+	if _, err := client.Connections().Writes().Resume(context.Background(), "exec-1", typedNil, nil); err != nil {
+		t.Fatalf("Writes().Resume with typed-nil body failed: %v", err)
+	}
+	if seenBody != "" || seenContentType != "" {
+		t.Fatalf("typed-nil Resume must send empty body and no Content-Type, got body=%q contentType=%q", seenBody, seenContentType)
+	}
+
+	// Typed-nil passed to required-body Writes().Create returns *ConfigError.
+	_, reqErr := client.Connections().Writes().Create(context.Background(), typedNil, nil)
+	var cfgErr *cloudthinker.ConfigError
+	if !errors.As(reqErr, &cfgErr) {
+		t.Fatalf("expected ConfigError for typed-nil required body, got %v", reqErr)
+	}
+
+	// 2. ExecutionApproved is terminal and WaitForExecution rejects negative Timeout while accepting 0 (default).
+	if cloudthinker.ParseExecutionState("approved") != cloudthinker.ExecutionApproved || !cloudthinker.ExecutionApproved.IsTerminal() {
+		t.Fatalf("expected approved to parse and be terminal")
+	}
+	_, negErr := cloudthinker.WaitForExecution(
+		context.Background(),
+		cloudthinker.ExecutionWaitConfig{Timeout: -1 * time.Second},
+		func(_ context.Context, _ string) (cloudthinker.ExecutionPollResult[int], error) {
+			return cloudthinker.ExecutionPollResult[int]{State: cloudthinker.ExecutionSucceeded}, nil
+		},
+		nil,
+	)
+	if !errors.As(negErr, &cfgErr) {
+		t.Fatalf("expected ConfigError for negative wait timeout, got %v", negErr)
+	}
+
+	approvedRes, err := cloudthinker.WaitForExecution(
+		context.Background(),
+		cloudthinker.ExecutionWaitConfig{},
+		func(_ context.Context, _ string) (cloudthinker.ExecutionPollResult[int], error) {
+			return cloudthinker.ExecutionPollResult[int]{
+				State:      cloudthinker.ExecutionApproved,
+				NextCursor: "42",
+				Payload:    7,
+			}, nil
+		},
+		nil,
+	)
+	if err != nil || approvedRes.StopReason != cloudthinker.ExecutionStopTerminal ||
+		approvedRes.TerminalState != cloudthinker.ExecutionApproved ||
+		approvedRes.FinalUpdate == nil || approvedRes.FinalUpdate.Cursor != "42" {
+		t.Fatalf("unexpected approved wait result: %+v err=%v", approvedRes, err)
+	}
+
+	// 3. Transient poll error preserves FinalUpdate and Cursor and unwraps to *APIError.
+	pollStep := 0
+	partialRes, pollErr := cloudthinker.WaitForExecution(
+		context.Background(),
+		cloudthinker.ExecutionWaitConfig{InitialInterval: 5 * time.Millisecond, Timeout: 2 * time.Second},
+		func(_ context.Context, cursor string) (cloudthinker.ExecutionPollResult[int], error) {
+			pollStep++
+			if pollStep == 1 {
+				return cloudthinker.ExecutionPollResult[int]{
+					State:      cloudthinker.ExecutionRunning,
+					NextCursor: "10",
+					Payload:    1,
+				}, nil
+			}
+			if cursor != "10" {
+				t.Fatalf("expected cursor 10, got %q", cursor)
+			}
+			return cloudthinker.ExecutionPollResult[int]{}, &cloudthinker.APIError{
+				StatusCode: http.StatusServiceUnavailable,
+				Category:   cloudthinker.CategoryDependencyUnavailable,
+				Code:       "dependency_unavailable",
+				Message:    "transient 503",
+			}
+		},
+		nil,
+	)
+	var execPollErr *cloudthinker.ExecutionPollError[int]
+	if !errors.As(pollErr, &execPollErr) {
+		t.Fatalf("expected *ExecutionPollError, got %T: %v", pollErr, pollErr)
+	}
+	if execPollErr.Poll != 2 || execPollErr.Cursor != "10" || execPollErr.LastUpdate == nil || execPollErr.LastUpdate.Payload != 1 {
+		t.Fatalf("unexpected ExecutionPollError: %+v", execPollErr)
+	}
+	if partialRes.FinalUpdate == nil || partialRes.FinalUpdate.Cursor != "10" {
+		t.Fatalf("expected partialRes.FinalUpdate preserved, got %+v", partialRes)
+	}
+	if apiErr, ok := cloudthinker.AsAPIError(pollErr); !ok || apiErr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected AsAPIError to unwrap ExecutionPollError, got %+v ok=%t", apiErr, ok)
+	}
+
+	// Resume cleanly from preserved cursor.
+	resumedRes, err := cloudthinker.WaitForExecution(
+		context.Background(),
+		cloudthinker.ExecutionWaitConfig{
+			InitialInterval: 5 * time.Millisecond,
+			Timeout:         2 * time.Second,
+			InitialCursor:   execPollErr.Cursor,
+		},
+		func(_ context.Context, cursor string) (cloudthinker.ExecutionPollResult[int], error) {
+			if cursor != "10" {
+				t.Fatalf("expected initial cursor 10, got %q", cursor)
+			}
+			return cloudthinker.ExecutionPollResult[int]{
+				State:      cloudthinker.ExecutionSucceeded,
+				NextCursor: "12",
+				Payload:    2,
+			}, nil
+		},
+		nil,
+	)
+	if err != nil || resumedRes.StopReason != cloudthinker.ExecutionStopTerminal || resumedRes.FinalUpdate.Cursor != "12" {
+		t.Fatalf("unexpected resumed wait result: %+v err=%v", resumedRes, err)
+	}
+}
+
+func TestGoExplicitWithTimeoutEnforcedWithLongerContextAndDefaultNotTruncated(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(450 * time.Millisecond):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":"ok"}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+
+	// Explicit New(WithTimeout(150ms)) with a 10s context deadline MUST time out at ~150ms.
+	explicitClient, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(0),
+		cloudthinker.WithTimeout(150*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("New explicitClient failed: %v", err)
+	}
+	defer func() { _ = explicitClient.Close() }()
+
+	ctx10s, cancel10s := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel10s()
+	start := time.Now()
+	_, err = explicitClient.Token().Get(ctx10s)
+	elapsed := time.Since(start)
+	var netErr *cloudthinker.NetworkError
+	if !errors.As(err, &netErr) || !netErr.TimedOut {
+		t.Fatalf("expected timed-out *NetworkError for explicit WithTimeout(150ms), got %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("explicit WithTimeout(150ms) took %v; expected ~150ms (not 10s)", elapsed)
+	}
+
+	// Default New() (no WithTimeout) with a 2s context deadline MUST NOT truncate and succeeds.
+	defaultClient, err := cloudthinker.New(
+		cloudthinker.WithBaseURL(server.URL+"/api/public"),
+		cloudthinker.WithToken("ct_sat_abc"),
+		cloudthinker.WithRetries(0),
+	)
+	if err != nil {
+		t.Fatalf("New defaultClient failed: %v", err)
+	}
+	defer func() { _ = defaultClient.Close() }()
+
+	ctx2s, cancel2s := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2s()
+	raw, err := defaultClient.Token().Get(ctx2s)
+	if err != nil {
+		t.Fatalf("default New() with 2s ctx deadline should succeed: %v", err)
+	}
+	decoded, err := cloudthinker.DecodeResponse[testPayload](raw)
+	if err != nil || decoded.Data.Value != "ok" {
+		t.Fatalf("unexpected response: %+v err=%v", decoded, err)
+	}
+}
+
+func TestGoWaitForExecutionNormalizesStates(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  cloudthinker.ExecutionState
+		want cloudthinker.ExecutionState
+	}{
+		{name: "completed_alias", raw: cloudthinker.ExecutionState("completed"), want: cloudthinker.ExecutionSucceeded},
+		{name: "uppercase_approved", raw: cloudthinker.ExecutionState("APPROVED"), want: cloudthinker.ExecutionApproved},
+		{name: "trailing_space_approved", raw: cloudthinker.ExecutionState("approved "), want: cloudthinker.ExecutionApproved},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenUpdates []cloudthinker.ExecutionState
+			res, err := cloudthinker.WaitForExecution(
+				context.Background(),
+				cloudthinker.ExecutionWaitConfig{
+					InitialInterval: time.Millisecond,
+					Timeout:         time.Second,
+				},
+				func(_ context.Context, _ string) (cloudthinker.ExecutionPollResult[int], error) {
+					return cloudthinker.ExecutionPollResult[int]{
+						State:      tc.raw,
+						NextCursor: "5",
+						Payload:    1,
+					}, nil
+				},
+				func(update cloudthinker.ExecutionPollUpdate[int]) {
+					seenUpdates = append(seenUpdates, update.State)
+				},
+			)
+			if err != nil {
+				t.Fatalf("WaitForExecution failed: %v", err)
+			}
+			if res.StopReason != cloudthinker.ExecutionStopTerminal {
+				t.Fatalf("StopReason = %q, want %q", res.StopReason, cloudthinker.ExecutionStopTerminal)
+			}
+			if res.TerminalState != tc.want {
+				t.Fatalf("TerminalState = %q, want %q", res.TerminalState, tc.want)
+			}
+			if res.FinalUpdate == nil || res.FinalUpdate.State != tc.want {
+				t.Fatalf("FinalUpdate = %+v, want State %q", res.FinalUpdate, tc.want)
+			}
+			if len(seenUpdates) != 1 || seenUpdates[0] != tc.want {
+				t.Fatalf("onUpdate states = %v, want [%q]", seenUpdates, tc.want)
+			}
+		})
+	}
+}

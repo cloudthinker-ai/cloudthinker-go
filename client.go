@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -131,13 +133,44 @@ func WithRetries(retries int) Option {
 	}
 }
 
+// CallOption configures per-request overrides on a derived Client handle via
+// Client.WithOptions.
+type CallOption func(*callConfig)
+
+type callConfig struct {
+	timeout     time.Duration
+	hasTimeout  bool
+	retryPolicy RetryPolicy
+	hasPolicy   bool
+}
+
+// WithCallTimeout sets an explicit per-request HTTP timeout override on a
+// derived Client handle.
+func WithCallTimeout(timeout time.Duration) CallOption {
+	return func(c *callConfig) {
+		c.timeout = timeout
+		c.hasTimeout = true
+	}
+}
+
+// WithCallRetryPolicy sets an explicit per-request RetryPolicy override on a
+// derived Client handle.
+func WithCallRetryPolicy(policy RetryPolicy) CallOption {
+	return func(c *callConfig) {
+		c.retryPolicy = policy
+		c.hasPolicy = true
+	}
+}
+
 // Client is an immutable, goroutine-safe client for the CloudThinker public API.
 //
-// Scoped handles returned by Workspace share the underlying HTTP connection
-// pool and single-flight OAuth refresh state.
+// Scoped handles returned by Workspace and WithOptions share the underlying
+// HTTP connection pool and single-flight OAuth refresh state.
 type Client struct {
-	transport *transport
-	workspace string
+	transport       *transport
+	workspace       string
+	callTimeout     time.Duration
+	callRetryPolicy RetryPolicy
 }
 
 // New constructs a validated CloudThinker Client from functional options.
@@ -226,6 +259,7 @@ func New(opts ...Option) (*Client, error) {
 		normalizedSurface,
 		cfg.httpClient,
 		timeout,
+		cfg.hasTimeout,
 		cfg.defaultHeaders,
 		retries,
 		retryPolicy,
@@ -281,8 +315,49 @@ func (c *Client) Workspace(id string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		transport: c.transport,
-		workspace: validated,
+		transport:       c.transport,
+		workspace:       validated,
+		callTimeout:     c.callTimeout,
+		callRetryPolicy: c.callRetryPolicy,
+	}, nil
+}
+
+// WithOptions returns a lightweight derived Client handle carrying per-request
+// CallOption overrides while sharing the underlying HTTP pool and OAuth state.
+func (c *Client) WithOptions(opts ...CallOption) (*Client, error) {
+	if c == nil || c.transport == nil {
+		return nil, &ConfigError{Message: "client must not be nil."}
+	}
+	var cfg callConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	timeout := c.callTimeout
+	if cfg.hasTimeout {
+		if cfg.timeout < 0 {
+			return nil, &ConfigError{Message: "timeout must not be negative."}
+		}
+		timeout = cfg.timeout
+	}
+	policy := c.callRetryPolicy
+	if cfg.hasPolicy {
+		if cfg.retryPolicy != "" {
+			normalized, err := cfg.retryPolicy.normalized(RetryStandard)
+			if err != nil {
+				return nil, err
+			}
+			policy = normalized
+		} else {
+			policy = ""
+		}
+	}
+	return &Client{
+		transport:       c.transport,
+		workspace:       c.workspace,
+		callTimeout:     timeout,
+		callRetryPolicy: policy,
 	}, nil
 }
 
@@ -354,11 +429,59 @@ func (c *Client) LogValue() slog.Value {
 
 // OperationCall describes an operation invocation used by generated wrappers.
 type OperationCall struct {
-	OperationID  string
-	Method       string
-	PathTemplate string
-	PathParams   []PathParam
-	Query        []QueryParam
+	OperationID        string
+	Method             string
+	PathTemplate       string
+	PathParams         []PathParam
+	Query              []QueryParam
+	Confirm            bool
+	DefaultRetryPolicy RetryPolicy
+}
+
+const (
+	defaultConnectionExecTimeoutSecs = 120.0
+	connectionTimeoutGraceSecs       = 30.0
+	connectionResumeTimeoutFloor     = 150 * time.Second
+)
+
+type connectionTimeoutBody struct {
+	Timeout         *float64 `json:"timeout"`
+	RunInBackground *bool    `json:"run_in_background"`
+}
+
+func connectionTimeoutFloor(operationID string, bodyBytes []byte) time.Duration {
+	switch operationID {
+	case "connections.writes.resume":
+		return connectionResumeTimeoutFloor
+	case "connections.reads.create", "connections.writes.create":
+		if len(bodyBytes) > 0 {
+			var parsed connectionTimeoutBody
+			if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
+				if parsed.RunInBackground != nil && *parsed.RunInBackground {
+					return 0
+				}
+				if parsed.Timeout != nil && !math.IsNaN(*parsed.Timeout) && !math.IsInf(*parsed.Timeout, 0) && *parsed.Timeout > 0 {
+					return time.Duration((*parsed.Timeout + connectionTimeoutGraceSecs) * float64(time.Second))
+				}
+			}
+		}
+		return time.Duration((defaultConnectionExecTimeoutSecs + connectionTimeoutGraceSecs) * float64(time.Second))
+	default:
+		return 0
+	}
+}
+
+func isNilMarshaler(body json.Marshaler) bool {
+	if body == nil {
+		return true
+	}
+	v := reflect.ValueOf(body)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // RawRequest executes a spec-driven request against the configured base URL and
@@ -375,7 +498,7 @@ func (c *Client) RawRequest(
 	return c.callOperation(
 		ctx,
 		OperationCall{
-			OperationID:  pathTemplate,
+			OperationID:  fmt.Sprintf("%s %s", method, pathTemplate),
 			Method:       method,
 			PathTemplate: pathTemplate,
 			PathParams:   pathParams,
@@ -410,15 +533,24 @@ func (c *Client) RawPage(
 	if err != nil {
 		return nil, err
 	}
-	policy := RetryPolicy("")
+	policy := c.callRetryPolicy
+	timeout := c.callTimeout
 	if opts != nil {
-		policy = opts.RetryPolicy
+		if opts.RetryPolicy != "" {
+			policy = opts.RetryPolicy
+		}
+		if opts.Timeout != 0 {
+			timeout = opts.Timeout
+		}
 	}
 	effectivePolicy, err := policy.normalized(c.transport.retryPolicy)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := c.transport.send(ctx, method, targetURL, nil, "", "", effectivePolicy)
+	raw, err := c.transport.send(ctx, method, targetURL, nil, sendOptions{
+		policy:  effectivePolicy,
+		timeout: timeout,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -431,6 +563,7 @@ func (c *Client) RawPage(
 			path:        renderedPath,
 			baseQuery:   cloneQueryParams(query),
 			retryPolicy: effectivePolicy,
+			timeout:     timeout,
 		},
 	)
 }
@@ -489,7 +622,7 @@ func (c *Client) callOperation(
 		return nil, err
 	}
 
-	if c.transport.surface.HasConfirmHandler() && isWriteMethod(call.Method) {
+	if c.transport.surface.HasConfirmHandler() && (call.Confirm || isWriteMethod(call.Method)) {
 		var target, summary string
 		if opts != nil {
 			target = opts.ConfirmTarget
@@ -501,7 +634,7 @@ func (c *Client) callOperation(
 	}
 
 	var bodyBytes []byte
-	if body != nil {
+	if !isNilMarshaler(body) {
 		encoded, err := body.MarshalJSON()
 		if err != nil {
 			return nil, &ConfigError{
@@ -518,14 +651,33 @@ func (c *Client) callOperation(
 	}
 
 	var key, etag string
-	var policy RetryPolicy
+	policy := call.DefaultRetryPolicy
+	if c.callRetryPolicy != "" {
+		policy = c.callRetryPolicy
+	}
+	timeout := c.callTimeout
 	if opts != nil {
 		key = opts.Key
 		etag = opts.ETag
-		policy = opts.RetryPolicy
+		if opts.RetryPolicy != "" {
+			policy = opts.RetryPolicy
+		}
+		if opts.Timeout != 0 {
+			timeout = opts.Timeout
+		}
+	}
+	var timeoutFloor time.Duration
+	if timeout == 0 {
+		timeoutFloor = connectionTimeoutFloor(call.OperationID, bodyBytes)
 	}
 
-	raw, err := c.transport.send(ctx, call.Method, targetURL, bodyBytes, key, etag, policy)
+	raw, err := c.transport.send(ctx, call.Method, targetURL, bodyBytes, sendOptions{
+		idempotencyKey: key,
+		etag:           etag,
+		policy:         policy,
+		timeout:        timeout,
+		timeoutFloor:   timeoutFloor,
+	})
 	if err != nil {
 		return nil, err
 	}

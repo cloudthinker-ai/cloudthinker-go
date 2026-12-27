@@ -83,6 +83,18 @@ type QueryParam struct {
 // RequestOptions holds optional per-request settings for read operations.
 type RequestOptions struct {
 	RetryPolicy RetryPolicy
+	// Timeout overrides the client default timeout for this request.
+	Timeout time.Duration
+}
+
+// WithTimeout returns a copy of RequestOptions with the given per-request timeout.
+func (o *RequestOptions) WithTimeout(timeout time.Duration) *RequestOptions {
+	var out RequestOptions
+	if o != nil {
+		out = *o
+	}
+	out.Timeout = timeout
+	return &out
 }
 
 // WriteOptions holds per-request controls for write operations (POST, PATCH,
@@ -93,12 +105,24 @@ type WriteOptions struct {
 	Key string
 	// ETag is sent in the If-Match header for optimistic concurrency control.
 	ETag string
-	// RetryPolicy overrides the client's default retry policy for this request.
+	// RetryPolicy overrides the operation and client default retry policy for this request.
 	RetryPolicy RetryPolicy
+	// Timeout overrides the client default timeout for this request.
+	Timeout time.Duration
 	// ConfirmTarget is an optional target label forwarded to ConfirmHandler.
 	ConfirmTarget string
 	// ConfirmSummary is an optional summary forwarded to ConfirmHandler.
 	ConfirmSummary string
+}
+
+// WithTimeout returns a copy of WriteOptions with the given per-request timeout.
+func (o *WriteOptions) WithTimeout(timeout time.Duration) *WriteOptions {
+	var out WriteOptions
+	if o != nil {
+		out = *o
+	}
+	out.Timeout = timeout
+	return &out
 }
 
 // NoAutoRetryOnUnknownOutcome returns WriteOptions configured with
@@ -109,21 +133,32 @@ func NoAutoRetryOnUnknownOutcome() *WriteOptions {
 	}
 }
 
+type sendOptions struct {
+	idempotencyKey string
+	etag           string
+	policy         RetryPolicy
+	timeout        time.Duration
+	timeoutFloor   time.Duration
+}
+
 type rawResponse struct {
 	bytes []byte
 	meta  Meta
 }
 
 type transport struct {
-	httpClient     *http.Client
-	ownsHTTPClient bool
-	baseURL        *url.URL
-	basePrefix     string
-	auth           tokenProvider
-	surface        SurfaceProfile
-	defaultHeaders http.Header
-	retries        int
-	retryPolicy    RetryPolicy
+	httpClient        *http.Client
+	ownsHTTPClient    bool
+	baseURL           *url.URL
+	basePrefix        string
+	auth              tokenProvider
+	surface           SurfaceProfile
+	defaultHeaders    http.Header
+	retries           int
+	retryPolicy       RetryPolicy
+	timeout           time.Duration
+	hasDefaultTimeout bool
+	explicitTimeout   bool
 }
 
 func refuseRedirects(_ *http.Request, _ []*http.Request) error {
@@ -136,22 +171,29 @@ func newTransport(
 	surface SurfaceProfile,
 	customHTTP *http.Client,
 	timeout time.Duration,
+	explicitTimeout bool,
 	defaultHeaders http.Header,
 	retries int,
 	retryPolicy RetryPolicy,
 ) (*transport, error) {
 	var httpClient *http.Client
 	ownsHTTPClient := false
+	hasDefaultTimeout := false
+	hasExplicitTimeout := false
 	if customHTTP != nil {
 		cloned := *customHTTP
 		cloned.CheckRedirect = refuseRedirects
 		httpClient = &cloned
 	} else {
+		// Leave http.Client.Timeout = 0 so per-attempt timeouts are enforced via
+		// context.WithTimeout without silently truncating longer caller ctx deadlines.
 		httpClient = &http.Client{
-			Timeout:       timeout,
+			Timeout:       0,
 			CheckRedirect: refuseRedirects,
 		}
 		ownsHTTPClient = true
+		hasDefaultTimeout = timeout > 0
+		hasExplicitTimeout = explicitTimeout && timeout > 0
 	}
 
 	var clonedHeaders http.Header
@@ -160,15 +202,18 @@ func newTransport(
 	}
 
 	return &transport{
-		httpClient:     httpClient,
-		ownsHTTPClient: ownsHTTPClient,
-		baseURL:        baseURL,
-		basePrefix:     normalizeBasePrefix(baseURL),
-		auth:           auth,
-		surface:        surface,
-		defaultHeaders: clonedHeaders,
-		retries:        retries,
-		retryPolicy:    retryPolicy,
+		httpClient:        httpClient,
+		ownsHTTPClient:    ownsHTTPClient,
+		baseURL:           baseURL,
+		basePrefix:        normalizeBasePrefix(baseURL),
+		auth:              auth,
+		surface:           surface,
+		defaultHeaders:    clonedHeaders,
+		retries:           retries,
+		retryPolicy:       retryPolicy,
+		timeout:           timeout,
+		hasDefaultTimeout: hasDefaultTimeout,
+		explicitTimeout:   hasExplicitTimeout,
 	}, nil
 }
 
@@ -259,20 +304,118 @@ func (t *transport) ensureSameBase(target *url.URL) error {
 	return nil
 }
 
+func (t *transport) effectiveTimeout(ctx context.Context, explicit, floor time.Duration) (time.Duration, error) {
+	if explicit < 0 {
+		return 0, &ConfigError{Message: "timeout must not be negative."}
+	}
+	if explicit > 0 {
+		return explicit, nil
+	}
+	if !t.hasDefaultTimeout || t.timeout <= 0 {
+		return 0, nil
+	}
+	if !t.explicitTimeout {
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			return 0, nil
+		}
+	}
+	effective := t.timeout
+	if floor > effective {
+		effective = floor
+	}
+	return effective, nil
+}
+
+type attemptResult struct {
+	status     int
+	headers    http.Header
+	body       []byte
+	doErr      error
+	readErr    error
+	attemptErr error
+}
+
+func (t *transport) executeAttempt(
+	ctx context.Context,
+	attemptTimeout time.Duration,
+	method string,
+	targetURL string,
+	baseHeaders http.Header,
+	token string,
+	body []byte,
+) (attemptResult, error) {
+	attemptCtx := ctx
+	var cancel context.CancelFunc
+	if attemptTimeout > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+	}
+
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(attemptCtx, method, targetURL, bodyReader)
+	if err != nil {
+		return attemptResult{}, &ConfigError{
+			Message: fmt.Sprintf("build HTTP request: %v", err),
+			Err:     err,
+		}
+	}
+	req.Header = baseHeaders.Clone()
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, doErr := t.httpClient.Do(req)
+	if doErr != nil {
+		return attemptResult{
+			doErr:      doErr,
+			attemptErr: attemptCtx.Err(),
+		}, nil
+	}
+
+	status := resp.StatusCode
+	respHeaders := resp.Header.Clone()
+	respBytes, readErr := readAndCloseBody(resp.Body)
+	if readErr != nil {
+		return attemptResult{
+			status:     status,
+			headers:    respHeaders,
+			readErr:    readErr,
+			attemptErr: attemptCtx.Err(),
+		}, nil
+	}
+
+	return attemptResult{
+		status:  status,
+		headers: respHeaders,
+		body:    respBytes,
+	}, nil
+}
+
+func (t *transport) authContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return ctx, func() {}
+}
+
 func (t *transport) send(
 	ctx context.Context,
 	method string,
 	targetURL *url.URL,
 	body []byte,
-	idempotencyKey string,
-	etag string,
-	policy RetryPolicy,
+	opts sendOptions,
 ) (rawResponse, error) {
 	if err := t.ensureSameBase(targetURL); err != nil {
 		return rawResponse{}, err
 	}
 
-	effectivePolicy, err := policy.normalized(t.retryPolicy)
+	effectivePolicy, err := opts.policy.normalized(t.retryPolicy)
+	if err != nil {
+		return rawResponse{}, err
+	}
+
+	attemptTimeout, err := t.effectiveTimeout(ctx, opts.timeout, opts.timeoutFloor)
 	if err != nil {
 		return rawResponse{}, err
 	}
@@ -280,11 +423,11 @@ func (t *transport) send(
 	isWrite := isWriteMethod(method)
 	effectiveKey := ""
 	if isWrite {
-		if idempotencyKey != "" {
-			if err := validateHeaderValue(headerIdemKey, idempotencyKey); err != nil {
+		if opts.idempotencyKey != "" {
+			if err := validateHeaderValue(headerIdemKey, opts.idempotencyKey); err != nil {
 				return rawResponse{}, err
 			}
-			effectiveKey = idempotencyKey
+			effectiveKey = opts.idempotencyKey
 		} else {
 			generated, err := newUUIDv4()
 			if err != nil {
@@ -293,8 +436,8 @@ func (t *transport) send(
 			effectiveKey = generated
 		}
 	}
-	if etag != "" {
-		if err := validateHeaderValue(headerIfMatch, etag); err != nil {
+	if opts.etag != "" {
+		if err := validateHeaderValue(headerIfMatch, opts.etag); err != nil {
 			return rawResponse{}, err
 		}
 	}
@@ -314,11 +457,13 @@ func (t *transport) send(
 	if effectiveKey != "" {
 		baseHeaders.Set(headerIdemKey, effectiveKey)
 	}
-	if etag != "" {
-		baseHeaders.Set(headerIfMatch, etag)
+	if opts.etag != "" {
+		baseHeaders.Set(headerIfMatch, opts.etag)
 	}
 
-	token, generation, err := t.auth.token(ctx, t.httpClient)
+	tokenCtx, cancelToken := t.authContext(ctx, attemptTimeout)
+	token, generation, err := t.auth.token(tokenCtx, t.httpClient)
+	cancelToken()
 	if err != nil {
 		return rawResponse{}, err
 	}
@@ -327,30 +472,19 @@ func (t *transport) send(
 	attempt := 0
 
 	for {
-		var bodyReader io.Reader
-		if len(body) > 0 {
-			bodyReader = bytes.NewReader(body)
+		res, buildErr := t.executeAttempt(ctx, attemptTimeout, method, targetURL.String(), baseHeaders, token, body)
+		if buildErr != nil {
+			return rawResponse{}, buildErr
 		}
-		req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), bodyReader)
-		if err != nil {
-			return rawResponse{}, &ConfigError{
-				Message: fmt.Sprintf("build HTTP request: %v", err),
-				Err:     err,
-			}
-		}
-		req.Header = baseHeaders.Clone()
-		req.Header.Set("Authorization", "Bearer "+token)
-
-		resp, err := t.httpClient.Do(req)
-		if err != nil {
-			timedOut := isTimeoutError(err)
+		if res.doErr != nil {
+			timedOut := isTimeoutError(res.doErr) || errors.Is(res.attemptErr, context.DeadlineExceeded)
 			unknownOutcome := isWrite
-			if ctx.Err() != nil || effectivePolicy == RetryNoAutoRetryOnUnknownOutcome || attempt >= t.retries {
+			if ctx.Err() != nil || (timedOut && isWrite) || effectivePolicy == RetryNoAutoRetryOnUnknownOutcome || attempt >= t.retries {
 				return rawResponse{}, &NetworkError{
-					Message:        fmt.Sprintf("Could not reach CloudThinker: %v", err),
+					Message:        fmt.Sprintf("Could not reach CloudThinker: %v", res.doErr),
 					TimedOut:       timedOut,
 					UnknownOutcome: unknownOutcome,
-					Err:            err,
+					Err:            res.doErr,
 				}
 			}
 			if sleepErr := sleepWithContext(ctx, jitteredBackoff(attempt)); sleepErr != nil {
@@ -365,37 +499,39 @@ func (t *transport) send(
 			continue
 		}
 
-		status := resp.StatusCode
-		respHeaders := resp.Header.Clone()
+		if res.readErr != nil {
+			timedOut := isTimeoutError(res.readErr) || errors.Is(res.attemptErr, context.DeadlineExceeded)
+			if ctx.Err() != nil || (timedOut && isWrite) || effectivePolicy == RetryNoAutoRetryOnUnknownOutcome || attempt >= t.retries {
+				return rawResponse{}, &NetworkError{
+					Message:        fmt.Sprintf("Failed to read CloudThinker response: %v", res.readErr),
+					TimedOut:       timedOut,
+					UnknownOutcome: isWrite,
+					Err:            res.readErr,
+				}
+			}
+			if sleepErr := sleepWithContext(ctx, jitteredBackoff(attempt)); sleepErr != nil {
+				return rawResponse{}, &NetworkError{
+					Message:        fmt.Sprintf("Request cancelled while waiting to retry: %v", sleepErr),
+					TimedOut:       errors.Is(sleepErr, context.DeadlineExceeded),
+					UnknownOutcome: isWrite,
+					Err:            sleepErr,
+				}
+			}
+			attempt++
+			continue
+		}
+
+		status := res.status
+		respHeaders := res.headers
+		respBytes := res.body
 		meta := metaFromResponse(status, respHeaders)
 		wait, hasWait := parseWaitDuration(respHeaders)
 
-		respBytes, readErr := readAndCloseBody(resp.Body)
-		if readErr != nil {
-			timedOut := isTimeoutError(readErr)
-			if ctx.Err() != nil || effectivePolicy == RetryNoAutoRetryOnUnknownOutcome || attempt >= t.retries {
-				return rawResponse{}, &NetworkError{
-					Message:        fmt.Sprintf("Failed to read CloudThinker response: %v", readErr),
-					TimedOut:       timedOut,
-					UnknownOutcome: isWrite,
-					Err:            readErr,
-				}
-			}
-			if sleepErr := sleepWithContext(ctx, jitteredBackoff(attempt)); sleepErr != nil {
-				return rawResponse{}, &NetworkError{
-					Message:        fmt.Sprintf("Request cancelled while waiting to retry: %v", sleepErr),
-					TimedOut:       errors.Is(sleepErr, context.DeadlineExceeded),
-					UnknownOutcome: isWrite,
-					Err:            sleepErr,
-				}
-			}
-			attempt++
-			continue
-		}
-
 		if status == http.StatusUnauthorized && !refreshed {
 			refreshed = true
-			nextToken, nextGen, supported, refreshErr := t.auth.refresh(ctx, t.httpClient, token, generation)
+			refreshCtx, cancelRefresh := t.authContext(ctx, attemptTimeout)
+			nextToken, nextGen, supported, refreshErr := t.auth.refresh(refreshCtx, t.httpClient, token, generation)
+			cancelRefresh()
 			if refreshErr != nil {
 				return rawResponse{}, refreshErr
 			}

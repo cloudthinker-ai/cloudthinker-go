@@ -2,6 +2,7 @@ package cloudthinker
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ const (
 	ExecutionQueued           ExecutionState = "queued"
 	ExecutionRunning          ExecutionState = "running"
 	ExecutionAwaitingApproval ExecutionState = "awaiting_approval"
+	ExecutionApproved         ExecutionState = "approved"
 	ExecutionSucceeded        ExecutionState = "succeeded"
 	ExecutionFailed           ExecutionState = "failed"
 	ExecutionCancelled        ExecutionState = "cancelled"
@@ -35,6 +37,8 @@ func ParseExecutionState(raw string) ExecutionState {
 		return ExecutionRunning
 	case "awaiting_approval":
 		return ExecutionAwaitingApproval
+	case "approved":
+		return ExecutionApproved
 	case "succeeded", "completed":
 		return ExecutionSucceeded
 	case "failed":
@@ -60,10 +64,12 @@ func (s ExecutionState) String() string {
 }
 
 // IsTerminal reports whether polling must stop immediately because the
-// execution reached a terminal state or requires human approval.
+// execution reached a terminal state, requires human approval, or is approved
+// and awaiting explicit resume.
 func (s ExecutionState) IsTerminal() bool {
 	switch s {
 	case ExecutionAwaitingApproval,
+		ExecutionApproved,
 		ExecutionSucceeded,
 		ExecutionFailed,
 		ExecutionCancelled,
@@ -89,13 +95,15 @@ const (
 
 // ExecutionWaitConfig configures polling intervals, backoff, timeout, and poll
 // cap for WaitForExecution. Zero-value durations and factors fall back to
-// DefaultExecutionWaitConfig().
+// DefaultExecutionWaitConfig() (for example Timeout == 0 uses 120s); negative
+// Timeout, InitialInterval, MaxInterval, or MaxPolls values return a *ConfigError.
 type ExecutionWaitConfig struct {
 	InitialInterval time.Duration
 	MaxInterval     time.Duration
 	BackoffFactor   float64
 	Timeout         time.Duration
 	MaxPolls        int
+	InitialCursor   string
 }
 
 // DefaultExecutionWaitConfig returns the standard polling defaults shared
@@ -110,12 +118,28 @@ func DefaultExecutionWaitConfig() ExecutionWaitConfig {
 	}
 }
 
+func (c ExecutionWaitConfig) validate() error {
+	if c.Timeout < 0 {
+		return &ConfigError{Message: "execution wait timeout must not be negative."}
+	}
+	if c.InitialInterval < 0 {
+		return &ConfigError{Message: "execution wait initial interval must not be negative."}
+	}
+	if c.MaxInterval < 0 {
+		return &ConfigError{Message: "execution wait max interval must not be negative."}
+	}
+	if c.MaxPolls < 0 {
+		return &ConfigError{Message: "execution wait max polls must not be negative."}
+	}
+	return nil
+}
+
 func (c ExecutionWaitConfig) withDefaults() ExecutionWaitConfig {
 	defaults := DefaultExecutionWaitConfig()
-	if c.InitialInterval <= 0 {
+	if c.InitialInterval == 0 {
 		c.InitialInterval = defaults.InitialInterval
 	}
-	if c.MaxInterval <= 0 {
+	if c.MaxInterval == 0 {
 		c.MaxInterval = defaults.MaxInterval
 	}
 	if c.MaxInterval < c.InitialInterval {
@@ -124,10 +148,37 @@ func (c ExecutionWaitConfig) withDefaults() ExecutionWaitConfig {
 	if c.BackoffFactor == 0 {
 		c.BackoffFactor = defaults.BackoffFactor
 	}
-	if c.Timeout <= 0 {
+	if c.Timeout == 0 {
 		c.Timeout = defaults.Timeout
 	}
 	return c
+}
+
+// ExecutionPollError is returned by WaitForExecution when a poll fails after
+// zero or more successful updates, preserving the last cursor and update for
+// safe resumption. Unwrap returns the underlying poll error so errors.As
+// matches *APIError or *NetworkError directly.
+type ExecutionPollError[T any] struct {
+	Poll       int
+	Cursor     string
+	LastUpdate *ExecutionPollUpdate[T]
+	Err        error
+}
+
+// Error returns a concise description of the failed poll.
+func (e *ExecutionPollError[T]) Error() string {
+	if e == nil {
+		return "<nil ExecutionPollError>"
+	}
+	return fmt.Sprintf("execution poll %d failed: %v", e.Poll, e.Err)
+}
+
+// Unwrap returns the underlying error returned by the poll callback.
+func (e *ExecutionPollError[T]) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // ExecutionPollResult is returned by the caller-supplied fetch callback for
@@ -188,12 +239,16 @@ func WaitForExecution[T any](
 		return ExecutionWaitResult[T]{}, &ConfigError{Message: "fetch callback must not be nil."}
 	}
 
+	if err := cfg.validate(); err != nil {
+		return ExecutionWaitResult[T]{}, err
+	}
+
 	effective := cfg.withDefaults()
 	waitCtx, cancel := context.WithTimeout(ctx, effective.Timeout)
 	defer cancel()
 
 	interval := effective.InitialInterval
-	cursor := ""
+	cursor := effective.InitialCursor
 	poll := 0
 	var lastUpdate *ExecutionPollUpdate[T]
 
@@ -213,15 +268,23 @@ func WaitForExecution[T any](
 					FinalUpdate: lastUpdate,
 				}, nil
 			}
-			return ExecutionWaitResult[T]{}, err
+			return ExecutionWaitResult[T]{
+				FinalUpdate: lastUpdate,
+			}, &ExecutionPollError[T]{
+				Poll:       poll + 1,
+				Cursor:     cursor,
+				LastUpdate: lastUpdate,
+				Err:        err,
+			}
 		}
 
+		state := ParseExecutionState(string(res.State))
 		cursor = pollCursor(cursor, res.NextCursor)
 		poll++
 		update := ExecutionPollUpdate[T]{
 			Poll:    poll,
 			Cursor:  cursor,
-			State:   res.State,
+			State:   state,
 			Payload: res.Payload,
 			Meta:    res.Meta,
 		}
@@ -229,11 +292,11 @@ func WaitForExecution[T any](
 			onUpdate(update)
 		}
 
-		if res.State.IsTerminal() {
+		if state.IsTerminal() {
 			finalCopy := update
 			return ExecutionWaitResult[T]{
 				StopReason:    ExecutionStopTerminal,
-				TerminalState: res.State,
+				TerminalState: state,
 				FinalUpdate:   &finalCopy,
 			}, nil
 		}

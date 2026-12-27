@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"time"
 )
 
 type pageWire[T any] struct {
@@ -18,6 +19,7 @@ type pageContinuation struct {
 	path        string
 	baseQuery   []QueryParam
 	retryPolicy RetryPolicy
+	timeout     time.Duration
 }
 
 // Page represents a single page of cursor-paginated results from the
@@ -106,7 +108,10 @@ func (p *Page[T]) Next(ctx context.Context) (*Page[T], error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := p.cont.transport.send(ctx, p.cont.method, targetURL, nil, "", "", p.cont.retryPolicy)
+	raw, err := p.cont.transport.send(ctx, p.cont.method, targetURL, nil, sendOptions{
+		policy:  p.cont.retryPolicy,
+		timeout: p.cont.timeout,
+	})
 	if err != nil {
 		return nil, err
 	}
