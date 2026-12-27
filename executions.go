@@ -268,14 +268,13 @@ func WaitForExecution[T any](
 					FinalUpdate: lastUpdate,
 				}, nil
 			}
-			return ExecutionWaitResult[T]{
-				FinalUpdate: lastUpdate,
-			}, &ExecutionPollError[T]{
+			pollErr := &ExecutionPollError[T]{
 				Poll:       poll + 1,
 				Cursor:     cursor,
 				LastUpdate: lastUpdate,
 				Err:        err,
 			}
+			return ExecutionWaitResult[T]{FinalUpdate: lastUpdate}, pollErr
 		}
 
 		state := ParseExecutionState(string(res.State))
