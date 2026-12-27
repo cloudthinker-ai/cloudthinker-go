@@ -156,6 +156,21 @@ type ExecutionWaitResult[T any] struct {
 	FinalUpdate   *ExecutionPollUpdate[T]
 }
 
+func pollCursor(current, received string) string {
+	if received == "" {
+		return current
+	}
+	if current == "" || strings.Trim(current, "0123456789") != "" || strings.Trim(received, "0123456789") != "" {
+		return received
+	}
+	previous := strings.TrimLeft(current, "0")
+	candidate := strings.TrimLeft(received, "0")
+	if len(candidate) < len(previous) || (len(candidate) == len(previous) && candidate < previous) {
+		return current
+	}
+	return received
+}
+
 // WaitForExecution polls a cursor-streaming execution with bounded exponential
 // backoff, honoring context cancellation and timeout immediately (including
 // while a fetch is in flight), and stops right away on any terminal or
@@ -201,10 +216,11 @@ func WaitForExecution[T any](
 			return ExecutionWaitResult[T]{}, err
 		}
 
+		cursor = pollCursor(cursor, res.NextCursor)
 		poll++
 		update := ExecutionPollUpdate[T]{
 			Poll:    poll,
-			Cursor:  res.NextCursor,
+			Cursor:  cursor,
 			State:   res.State,
 			Payload: res.Payload,
 			Meta:    res.Meta,
@@ -230,7 +246,6 @@ func WaitForExecution[T any](
 			}, nil
 		}
 
-		cursor = res.NextCursor
 		copyUpdate := update
 		lastUpdate = &copyUpdate
 

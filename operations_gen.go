@@ -533,6 +533,58 @@ var operationTable = [...]OperationMeta{
 		ItemSchema:      "",
 	},
 	{
+		ID:              "library.items.create",
+		Module:          "library",
+		Resource:        "items",
+		Verb:            "create",
+		Method:          "POST",
+		Path:            "/v1/workspaces/{workspace_id}/library/items",
+		WorkspaceScoped: true,
+		Paginated:       false,
+		BodySchema:      "LibraryItemCreate",
+		ResponseSchema:  "LibraryItem",
+		ItemSchema:      "",
+	},
+	{
+		ID:              "library.items.get",
+		Module:          "library",
+		Resource:        "items",
+		Verb:            "get",
+		Method:          "GET",
+		Path:            "/v1/workspaces/{workspace_id}/library/items/{item_id}",
+		WorkspaceScoped: true,
+		Paginated:       false,
+		BodySchema:      "",
+		ResponseSchema:  "LibraryItemDetail",
+		ItemSchema:      "",
+	},
+	{
+		ID:              "library.items.list",
+		Module:          "library",
+		Resource:        "items",
+		Verb:            "list",
+		Method:          "GET",
+		Path:            "/v1/workspaces/{workspace_id}/library/items",
+		WorkspaceScoped: true,
+		Paginated:       true,
+		BodySchema:      "",
+		ResponseSchema:  "LibraryItemPage",
+		ItemSchema:      "LibraryItem",
+	},
+	{
+		ID:              "library.items.update",
+		Module:          "library",
+		Resource:        "items",
+		Verb:            "update",
+		Method:          "PATCH",
+		Path:            "/v1/workspaces/{workspace_id}/library/items/{item_id}",
+		WorkspaceScoped: true,
+		Paginated:       false,
+		BodySchema:      "LibraryItemUpdate",
+		ResponseSchema:  "LibraryItem",
+		ItemSchema:      "",
+	},
+	{
 		ID:              "optimize.issues.get",
 		Module:          "optimize",
 		Resource:        "issues",
@@ -1420,6 +1472,38 @@ func (q *GuardrailsPatternsListQuery) toQueryParams() []QueryParam {
 	return params
 }
 
+// LibraryItemsListQuery holds query parameters for library.items.list.
+type LibraryItemsListQuery struct {
+	Search   *string
+	FolderID *string
+	Kind     *string
+	Limit    *int64
+	Cursor   *string
+}
+
+func (q *LibraryItemsListQuery) toQueryParams() []QueryParam {
+	if q == nil {
+		return nil
+	}
+	var params []QueryParam
+	if q.Search != nil {
+		params = append(params, QueryParam{Name: "search", Value: *q.Search})
+	}
+	if q.FolderID != nil {
+		params = append(params, QueryParam{Name: "folder_id", Value: *q.FolderID})
+	}
+	if q.Kind != nil {
+		params = append(params, QueryParam{Name: "kind", Value: *q.Kind})
+	}
+	if q.Limit != nil {
+		params = append(params, QueryParam{Name: "limit", Value: strconv.FormatInt(*q.Limit, 10)})
+	}
+	if q.Cursor != nil {
+		params = append(params, QueryParam{Name: "cursor", Value: *q.Cursor})
+	}
+	return params
+}
+
 // OptimizeIssuesListQuery holds query parameters for optimize.issues.list.
 type OptimizeIssuesListQuery struct {
 	ConnectionID *string
@@ -1974,6 +2058,11 @@ func (c *Client) Events() EventsModule {
 // Guardrails returns accessors for the guardrails API module.
 func (c *Client) Guardrails() GuardrailsModule {
 	return GuardrailsModule{client: c}
+}
+
+// Library returns accessors for the library API module.
+func (c *Client) Library() LibraryModule {
+	return LibraryModule{client: c}
 }
 
 // Optimize returns accessors for the optimize API module.
@@ -2784,6 +2873,86 @@ func (r GuardrailsPatternsResource) Update(ctx context.Context, patternID string
 			OperationID:  "guardrails.patterns.update",
 			Method:       http.MethodPatch,
 			PathTemplate: "/v1/workspaces/{workspace_id}/guardrails/patterns/{pattern_id}",
+			PathParams:   pathParams,
+			Query:        nil,
+		},
+		body,
+		opts,
+	)
+}
+
+// LibraryModule provides accessors for the library API module.
+type LibraryModule struct {
+	client *Client
+}
+
+// Items returns accessors for library.items operations.
+func (m LibraryModule) Items() LibraryItemsResource {
+	return LibraryItemsResource{client: m.client}
+}
+
+// LibraryItemsResource provides operations for library.items.
+type LibraryItemsResource struct {
+	client *Client
+}
+
+// Create invokes POST /v1/workspaces/{workspace_id}/library/items (library.items.create).
+func (r LibraryItemsResource) Create(ctx context.Context, body json.Marshaler, opts *WriteOptions) (*Response[json.RawMessage], error) {
+	if body == nil {
+		return nil, &ConfigError{Message: "library.items.create requires a non-nil request body."}
+	}
+	return r.client.callOperation(
+		ctx,
+		OperationCall{
+			OperationID:  "library.items.create",
+			Method:       http.MethodPost,
+			PathTemplate: "/v1/workspaces/{workspace_id}/library/items",
+			PathParams:   nil,
+			Query:        nil,
+		},
+		body,
+		opts,
+	)
+}
+
+// Get invokes GET /v1/workspaces/{workspace_id}/library/items/{item_id} (library.items.get).
+func (r LibraryItemsResource) Get(ctx context.Context, itemID string) (*Response[json.RawMessage], error) {
+	pathParams := []PathParam{
+		{Name: "item_id", Value: itemID},
+	}
+	return r.client.callOperation(
+		ctx,
+		OperationCall{
+			OperationID:  "library.items.get",
+			Method:       http.MethodGet,
+			PathTemplate: "/v1/workspaces/{workspace_id}/library/items/{item_id}",
+			PathParams:   pathParams,
+			Query:        nil,
+		},
+		nil,
+		nil,
+	)
+}
+
+// List invokes GET /v1/workspaces/{workspace_id}/library/items (library.items.list).
+func (r LibraryItemsResource) List(ctx context.Context, query *LibraryItemsListQuery) (*Page[json.RawMessage], error) {
+	return r.client.RawPage(ctx, http.MethodGet, "/v1/workspaces/{workspace_id}/library/items", nil, query.toQueryParams(), nil)
+}
+
+// Update invokes PATCH /v1/workspaces/{workspace_id}/library/items/{item_id} (library.items.update).
+func (r LibraryItemsResource) Update(ctx context.Context, itemID string, body json.Marshaler, opts *WriteOptions) (*Response[json.RawMessage], error) {
+	if body == nil {
+		return nil, &ConfigError{Message: "library.items.update requires a non-nil request body."}
+	}
+	pathParams := []PathParam{
+		{Name: "item_id", Value: itemID},
+	}
+	return r.client.callOperation(
+		ctx,
+		OperationCall{
+			OperationID:  "library.items.update",
+			Method:       http.MethodPatch,
+			PathTemplate: "/v1/workspaces/{workspace_id}/library/items/{item_id}",
 			PathParams:   pathParams,
 			Query:        nil,
 		},

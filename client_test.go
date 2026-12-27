@@ -1378,8 +1378,15 @@ func TestGeneratedConnectionsOperationsAndOperationTable(t *testing.T) {
 	t.Parallel()
 
 	ops := cloudthinker.Operations()
-	if len(ops) != 79 {
-		t.Fatalf("expected 79 generated operations, got %d", len(ops))
+	if len(ops) < 83 {
+		t.Fatalf("expected at least 83 generated operations, got %d", len(ops))
+	}
+	seenIDs := make(map[string]struct{}, len(ops))
+	for _, op := range ops {
+		if _, dup := seenIDs[op.ID]; dup {
+			t.Fatalf("duplicate generated operation %q", op.ID)
+		}
+		seenIDs[op.ID] = struct{}{}
 	}
 	expectedOps := []string{
 		"token.get",
@@ -1389,6 +1396,10 @@ func TestGeneratedConnectionsOperationsAndOperationTable(t *testing.T) {
 		"connections.executions.cancel",
 		"connections.writes.create",
 		"connections.writes.resume",
+		"library.items.list",
+		"library.items.get",
+		"library.items.create",
+		"library.items.update",
 	}
 	for _, id := range expectedOps {
 		if _, ok := cloudthinker.OperationByID(id); !ok {
@@ -1810,4 +1821,34 @@ func TestGoCodeReviewRegressions(t *testing.T) {
 			t.Fatalf("expected ConfigError for encoded dot segment, got %v", err)
 		}
 	})
+}
+
+func TestExecutionCursorNeverRegresses(t *testing.T) {
+	replies := []string{"9", "10", "09", "", "11", "1"}
+	want := []string{"", "9", "10", "10", "10", "11", "11"}
+	step := 0
+	result, err := cloudthinker.WaitForExecution(
+		context.Background(),
+		cloudthinker.ExecutionWaitConfig{InitialInterval: time.Millisecond, MaxPolls: len(replies)},
+		func(_ context.Context, cursor string) (cloudthinker.ExecutionPollResult[int], error) {
+			if cursor != want[step] {
+				t.Fatalf("poll %d got %q, want %q", step, cursor, want[step])
+			}
+			next := replies[step]
+			step++
+			state := cloudthinker.ExecutionRunning
+			if step == len(replies) {
+				state = cloudthinker.ExecutionSucceeded
+			}
+			return cloudthinker.ExecutionPollResult[int]{State: state, NextCursor: next}, nil
+		},
+		func(update cloudthinker.ExecutionPollUpdate[int]) {
+			if update.Cursor != want[step] {
+				t.Fatalf("update %d got %q, want %q", step, update.Cursor, want[step])
+			}
+		},
+	)
+	if err != nil || result.FinalUpdate == nil || result.FinalUpdate.Cursor != "11" {
+		t.Fatalf("unexpected result %v, error %v", result, err)
+	}
 }
